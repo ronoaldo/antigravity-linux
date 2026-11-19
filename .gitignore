@@ -1,0 +1,11 @@
+# Versões instaladas e diretórios de controle
+antigravity_*/
+antigravity-ide_*/
+current
+dl/
+icon.png
+
+# Arquivos temporários
+*.tmp
+*.log
+.DS_Store

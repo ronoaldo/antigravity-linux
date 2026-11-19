@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Gerenciador de versões e launcher do Google Antigravity App.
+#
+# Uso:
+#   antigravity                       Inicia a versão apontada por "current"
+#   antigravity update [--dry-run|-n] Verifica e baixa a versão mais nova e atualiza o "current"
+#   antigravity list                  Lista as versões instaladas e destaca a versão ativa
+#   antigravity use <versão>          Alterna o link "current" para uma versão específica
+#   antigravity help                  Exibe esta mensagem de ajuda
+
+set -euo pipefail
+
+ANTIGRAVITY_HOME="${ANTIGRAVITY_HOME:-$HOME/Software/Antigravity}"
+ANTIGRAVITY_DESKTOP_DIR="${ANTIGRAVITY_DESKTOP_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/applications}"
+ANTIGRAVITY_RELEASES_URL="${ANTIGRAVITY_RELEASES_URL:-https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases}"
+ANTIGRAVITY_ARTIFACT_BASE_URL="${ANTIGRAVITY_ARTIFACT_BASE_URL:-https://storage.googleapis.com/antigravity-public/antigravity-hub}"
+
+usage() {
+    cat <<'EOF'
+Uso: antigravity [COMANDO] [OPÇÕES]
+
+Sem subcomandos (ou passando flags do app), inicia a versão corrente do Google Antigravity App.
+
+Comandos de gerenciamento:
+  update [--dry-run|-n]  Verifica a versão mais recente, faz o download, instala,
+                         atualiza o symlink "current" e instala o atalho .desktop.
+                         Use --dry-run (ou -n) para apenas simular as ações.
+  list                   Lista todas as versões instaladas localmente e indica a ativa.
+  use <versão>           Alterna a versão ativa ("current") para a versão informada
+                         (ex.: "antigravity use 2.26.0").
+  help, --help, -h       Exibe esta ajuda.
+EOF
+}
+
+detect_platform() {
+    local arch="${ANTIGRAVITY_ARCH:-$(uname -m)}"
+    case "$arch" in
+        x86_64|amd64)
+            echo "linux-x64"
+            ;;
+        aarch64|arm64)
+            echo "linux-arm"
+            ;;
+        *)
+            echo "Erro: Arquitetura não suportada: $arch" >&2
+            return 1
+            ;;
+    esac
+}
+
+normalize_version() {
+    local raw="$1"
+    raw="${raw%/}"
+    raw="${raw##*/}"
+    raw="${raw#antigravity_}"
+    raw="${raw#v}"
+    echo "$raw"
+}
+
+get_current_version() {
+    local current_link="$ANTIGRAVITY_HOME/current"
+    if [[ -L "$current_link" && -e "$current_link" ]]; then
+        local target
+        target="$(readlink -f "$current_link")"
+        normalize_version "$target"
+        return 0
+    fi
+    return 1
+}
+
+list_installed_dirs() {
+    local d
+    local dirs=()
+    shopt -s nullglob
+    for d in "$ANTIGRAVITY_HOME"/antigravity_*/; do
+        if [[ -x "${d}antigravity" ]]; then
+            dirs+=("${d%/}")
+        fi
+    done
+    shopt -u nullglob
+
+    if [[ ${#dirs[@]} -eq 0 ]]; then
+        return 0
+    fi
+    printf '%s\n' "${dirs[@]}" | sort -V
+}
+
+fetch_latest_release() {
+    local json
+    if ! json="$(curl -fsSL "$ANTIGRAVITY_RELEASES_URL")"; then
+        echo "Erro: Falha ao consultar releases em $ANTIGRAVITY_RELEASES_URL" >&2
+        return 1
+    fi
+
+    local first_entry
+    first_entry="$(printf '%s' "$json" | grep -oE '\{[^}]*"version"[[:space:]]*:[[:space:]]*"[^"]+"[^}]*"execution_id"[[:space:]]*:[[:space:]]*"[^"]+"[^}]*\}' | head -n1 || true)"
+    if [[ -z "$first_entry" ]]; then
+        echo "Erro: Não foi possível identificar a versão mais recente no manifesto." >&2
+        return 1
+    fi
+
+    local version execution_id
+    version="$(printf '%s' "$first_entry" | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+    execution_id="$(printf '%s' "$first_entry" | sed -E 's/.*"execution_id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "$execution_id" =~ ^[0-9]+$ ]]; then
+        echo "Erro: Metadados de release inválidos (version=$version, execution_id=$execution_id)." >&2
+        return 1
+    fi
+
+    printf '%s %s\n' "$version" "$execution_id"
+}
+
+# Extrai o icon.png de dentro do arquivo resources/app.asar (formato ASAR do Electron)
+# sem depender de pacotes externos (apenas coreutils: od, head, grep, sed, tail).
+extract_icon_from_asar() {
+    local version_dir="$1"
+    local asar_file="$version_dir/resources/app.asar"
+    local icon_dest="$version_dir/resources/icon.png"
+    local fallback_icon="$ANTIGRAVITY_HOME/icon.png"
+
+    if [[ -s "$icon_dest" ]]; then
+        if [[ ! -s "$fallback_icon" ]]; then
+            cp -f "$icon_dest" "$fallback_icon"
+        fi
+        return 0
+    fi
+
+    if [[ -f "$asar_file" ]]; then
+        local header_size
+        header_size="$(od -An -t u4 -N 4 -j 4 "$asar_file" | tr -d '[:space:]')"
+        if [[ "$header_size" =~ ^[0-9]+$ ]] && [[ "$header_size" -gt 0 ]]; then
+            local meta
+            meta="$(head -c $((16 + header_size)) "$asar_file" | grep -ao '"icon\.png":{"size":[0-9]*,"offset":"[0-9]*"' | head -n1 || true)"
+            if [[ -n "$meta" ]]; then
+                local size offset start
+                size="$(printf '%s' "$meta" | sed -E 's/.*"size":([0-9]+).*/\1/')"
+                offset="$(printf '%s' "$meta" | sed -E 's/.*"offset":"([0-9]+)".*/\1/')"
+                start=$((8 + header_size + offset + 1))
+                tail -c +"$start" "$asar_file" | head -c "$size" > "$icon_dest"
+                cp -f "$icon_dest" "$fallback_icon"
+                return 0
+            fi
+        fi
+    fi
+
+    # Caso uma versão antiga não tenha icon.png no ASAR, reutiliza o ícone salvo anteriormente
+    if [[ -s "$fallback_icon" ]]; then
+        mkdir -p "$version_dir/resources"
+        cp -f "$fallback_icon" "$icon_dest"
+        return 0
+    fi
+
+    return 1
+}
+
+install_desktop_entry() {
+    local desktop_file="$ANTIGRAVITY_DESKTOP_DIR/antigravity.desktop"
+    local current_link="$ANTIGRAVITY_HOME/current"
+    local icon_path="$current_link/resources/icon.png"
+
+    if [[ ! -f "$icon_path" && -f "$ANTIGRAVITY_HOME/icon.png" ]]; then
+        icon_path="$ANTIGRAVITY_HOME/icon.png"
+    fi
+
+    mkdir -p "$ANTIGRAVITY_DESKTOP_DIR"
+    cat > "$desktop_file" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Antigravity
+Comment=Google Antigravity - Agentic Desktop Application
+Exec=$current_link/antigravity %U
+Icon=$icon_path
+Terminal=false
+Categories=Utility;
+StartupWMClass=Antigravity
+EOF
+    chmod 0644 "$desktop_file"
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$ANTIGRAVITY_DESKTOP_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
+activate_version() {
+    local version
+    version="$(normalize_version "$1")"
+    local target_dir="$ANTIGRAVITY_HOME/antigravity_${version}"
+
+    if [[ ! -d "$target_dir" || ! -x "$target_dir/antigravity" ]]; then
+        echo "Erro: Versão '$version' não encontrada ou executável ausente em $target_dir" >&2
+        return 1
+    fi
+
+    extract_icon_from_asar "$target_dir" || true
+    ln -sfn "$target_dir" "$ANTIGRAVITY_HOME/current"
+    install_desktop_entry
+    echo "Versão ativa definida para: $version ($ANTIGRAVITY_HOME/current -> $target_dir)"
+}
+
+cmd_list() {
+    local current_ver=""
+    current_ver="$(get_current_version || true)"
+
+    local dirs
+    mapfile -t dirs < <(list_installed_dirs)
+
+    if [[ ${#dirs[@]} -eq 0 ]]; then
+        echo "Nenhuma versão do Antigravity instalada em $ANTIGRAVITY_HOME."
+        return 0
+    fi
+
+    echo "Versões instaladas em $ANTIGRAVITY_HOME:"
+    local d ver
+    for d in "${dirs[@]}"; do
+        ver="$(normalize_version "$d")"
+        if [[ "$ver" == "$current_ver" ]]; then
+            printf '  * %-10s (current -> %s)\n' "$ver" "$d"
+        else
+            printf '    %-10s (%s)\n' "$ver" "$d"
+        fi
+    done
+}
+
+cmd_use() {
+    if [[ $# -lt 1 || -z "${1:-}" ]]; then
+        echo "Erro: Informe a versão que deseja utilizar. Exemplo: antigravity use 2.26.0" >&2
+        return 1
+    fi
+    activate_version "$1"
+}
+
+cmd_update() {
+    local dry_run=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run|-n)
+                dry_run=true
+                shift
+                ;;
+            *)
+                echo "Erro: Opção desconhecida para 'update': $1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    local platform
+    platform="$(detect_platform)"
+
+    local release_info latest_version execution_id
+    release_info="$(fetch_latest_release)"
+    read -r latest_version execution_id <<< "$release_info"
+
+    local current_ver
+    current_ver="$(get_current_version || echo "nenhuma")"
+
+    local download_url="${ANTIGRAVITY_ARTIFACT_BASE_URL}/${latest_version}-${execution_id}/${platform}/Antigravity.tar.gz"
+    local dl_dir="$ANTIGRAVITY_HOME/dl"
+    local archive_path="$dl_dir/Antigravity-${latest_version}.tar.gz"
+    local target_dir="$ANTIGRAVITY_HOME/antigravity_${latest_version}"
+    local desktop_file="$ANTIGRAVITY_DESKTOP_DIR/antigravity.desktop"
+
+    echo "Versão corrente : $current_ver"
+    echo "Versão mais nova: $latest_version (build $execution_id)"
+    echo "URL de download : $download_url"
+
+    if [[ "$dry_run" == true ]]; then
+        echo "[DRY-RUN] Nenhuma alteração será realizada."
+        if [[ -d "$target_dir" && -x "$target_dir/antigravity" ]]; then
+            echo "[DRY-RUN] A versão $latest_version já está instalada em $target_dir."
+        else
+            echo "[DRY-RUN] Baixaria $download_url -> $archive_path"
+            echo "[DRY-RUN] Extrairia $archive_path -> $target_dir"
+        fi
+        echo "[DRY-RUN] Extrairia ícone de $target_dir/resources/app.asar -> $target_dir/resources/icon.png"
+        echo "[DRY-RUN] Atualizaria link simbólico $ANTIGRAVITY_HOME/current -> $target_dir"
+        echo "[DRY-RUN] Instalaria atalho $desktop_file (Categoria: Utility)"
+        return 0
+    fi
+
+    mkdir -p "$dl_dir"
+
+    if [[ -d "$target_dir" && -x "$target_dir/antigravity" ]]; then
+        echo "A versão $latest_version já está instalada em $target_dir."
+    else
+        if [[ ! -s "$archive_path" ]]; then
+            echo "Baixando Antigravity $latest_version..."
+            local tmp_archive="${archive_path}.part.$$"
+            trap 'rm -f "$tmp_archive"' EXIT
+            curl -fL --progress-bar -o "$tmp_archive" "$download_url"
+            mv -f "$tmp_archive" "$archive_path"
+            trap - EXIT
+        else
+            echo "Arquivo já existente em $archive_path, reutilizando..."
+        fi
+
+        echo "Extraindo para $target_dir..."
+        local tmp_extract="${target_dir}.tmp.$$"
+        rm -rf "$tmp_extract"
+        mkdir -p "$tmp_extract"
+        tar -xzf "$archive_path" -C "$tmp_extract" --strip-components=1
+        rm -rf "$target_dir"
+        mv "$tmp_extract" "$target_dir"
+    fi
+
+    activate_version "$latest_version"
+}
+
+cmd_launch() {
+    local current_link="$ANTIGRAVITY_HOME/current"
+
+    if [[ ! -x "$current_link/antigravity" ]]; then
+        local latest_installed
+        latest_installed="$(list_installed_dirs | tail -n1 || true)"
+        if [[ -z "$latest_installed" ]]; then
+            echo "Erro: Nenhuma instalação do Antigravity encontrada em $ANTIGRAVITY_HOME." >&2
+            echo "Execute 'antigravity update' para baixar e instalar a versão mais recente." >&2
+            return 1
+        fi
+        activate_version "$latest_installed" >/dev/null
+    fi
+
+    exec "$current_link/antigravity" "$@"
+}
+
+main() {
+    local subcmd="${1:-}"
+    case "$subcmd" in
+        update)
+            shift
+            cmd_update "$@"
+            ;;
+        list)
+            shift
+            cmd_list "$@"
+            ;;
+        use)
+            shift
+            cmd_use "$@"
+            ;;
+        help|--help|-h)
+            usage
+            ;;
+        *)
+            cmd_launch "$@"
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
