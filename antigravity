@@ -68,12 +68,24 @@ get_current_version() {
     return 1
 }
 
+resolve_app_binary() {
+    local dir="$1"
+    local candidate
+    for candidate in "$dir/antigravity-app" "$dir/antigravity"; do
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 list_installed_dirs() {
     local d
     local dirs=()
     shopt -s nullglob
     for d in "$ANTIGRAVITY_HOME"/antigravity_*/; do
-        if [[ -x "${d}antigravity" ]]; then
+        if resolve_app_binary "${d%/}" >/dev/null; then
             dirs+=("${d%/}")
         fi
     done
@@ -158,6 +170,9 @@ install_desktop_entry() {
     local desktop_file="$ANTIGRAVITY_DESKTOP_DIR/antigravity.desktop"
     local current_link="$ANTIGRAVITY_HOME/current"
     local icon_path="$current_link/resources/icon.png"
+    local exec_bin
+
+    exec_bin="$(resolve_app_binary "$current_link" || echo "$current_link/antigravity")"
 
     if [[ ! -f "$icon_path" && -f "$ANTIGRAVITY_HOME/icon.png" ]]; then
         icon_path="$ANTIGRAVITY_HOME/icon.png"
@@ -170,7 +185,7 @@ Version=1.0
 Type=Application
 Name=Antigravity
 Comment=Google Antigravity - Agentic Desktop Application
-Exec=$current_link/antigravity %U
+Exec=$exec_bin %U
 Icon=$icon_path
 Terminal=false
 Categories=Utility;
@@ -188,7 +203,7 @@ activate_version() {
     version="$(normalize_version "$1")"
     local target_dir="$ANTIGRAVITY_HOME/antigravity_${version}"
 
-    if [[ ! -d "$target_dir" || ! -x "$target_dir/antigravity" ]]; then
+    if [[ ! -d "$target_dir" ]] || ! resolve_app_binary "$target_dir" >/dev/null; then
         echo "Erro: Versão '$version' não encontrada ou executável ausente em $target_dir" >&2
         return 1
     fi
@@ -268,7 +283,7 @@ cmd_update() {
 
     if [[ "$dry_run" == true ]]; then
         echo "[DRY-RUN] Nenhuma alteração será realizada."
-        if [[ -d "$target_dir" && -x "$target_dir/antigravity" ]]; then
+        if [[ -d "$target_dir" ]] && resolve_app_binary "$target_dir" >/dev/null; then
             echo "[DRY-RUN] A versão $latest_version já está instalada em $target_dir."
         else
             echo "[DRY-RUN] Baixaria $download_url -> $archive_path"
@@ -282,7 +297,7 @@ cmd_update() {
 
     mkdir -p "$dl_dir"
 
-    if [[ -d "$target_dir" && -x "$target_dir/antigravity" ]]; then
+    if [[ -d "$target_dir" ]] && resolve_app_binary "$target_dir" >/dev/null; then
         echo "A versão $latest_version já está instalada em $target_dir."
     else
         if [[ ! -s "$archive_path" ]]; then
@@ -310,8 +325,9 @@ cmd_update() {
 
 cmd_launch() {
     local current_link="$ANTIGRAVITY_HOME/current"
+    local app_bin=""
 
-    if [[ ! -x "$current_link/antigravity" ]]; then
+    if ! app_bin="$(resolve_app_binary "$current_link")"; then
         local latest_installed
         latest_installed="$(list_installed_dirs | tail -n1 || true)"
         if [[ -z "$latest_installed" ]]; then
@@ -320,9 +336,10 @@ cmd_launch() {
             return 1
         fi
         activate_version "$latest_installed" >/dev/null
+        app_bin="$(resolve_app_binary "$current_link")"
     fi
 
-    exec "$current_link/antigravity" "$@"
+    exec "$app_bin" "$@"
 }
 
 main() {

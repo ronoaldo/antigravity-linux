@@ -81,15 +81,16 @@ with open(sys.argv[7], "wb") as f:
 create_mock_tarball() {
     local tarball_path="$1"
     local version="$2"
+    local bin_name="${3:-antigravity}"
     local work_dir
     work_dir="$(mktemp -d)"
 
     mkdir -p "$work_dir/Antigravity-x64/resources"
-    cat > "$work_dir/Antigravity-x64/antigravity" <<EOF
+    cat > "$work_dir/Antigravity-x64/$bin_name" <<EOF
 #!/usr/bin/env bash
 echo "RUNNING_ANTIGRAVITY_${version} ARGS:\$*"
 EOF
-    chmod +x "$work_dir/Antigravity-x64/antigravity"
+    chmod +x "$work_dir/Antigravity-x64/$bin_name"
     create_mock_asar "$work_dir/Antigravity-x64/resources/app.asar"
 
     mkdir -p "$(dirname "$tarball_path")"
@@ -180,6 +181,44 @@ EOF
     assert_file_exists "$ANTIGRAVITY_HOME/dl/Antigravity-2.28.2.tar.gz" "Tarball baixado em dl/"
     assert_eq "2.28.2" "$(get_current_version)" "current deve apontar para 2.28.2 após update"
     assert_eq "RUNNING_ANTIGRAVITY_2.28.2 ARGS:--flag" "$("$CLI" --flag)" "Launcher executa 2.28.2 recém-instalado"
+    assert_contains "$(cat "$ANTIGRAVITY_DESKTOP_DIR/antigravity.desktop")" "Exec=$ANTIGRAVITY_HOME/current/antigravity %U" ".desktop aponta para binário legado antigravity"
+
+    # 10. Testa compatibilidade com o novo binário 'antigravity-app' (>= 2.42.0)
+    local t_new="$tmp_root/t_new.tar.gz"
+    create_mock_tarball "$t_new" "2.42.0" "antigravity-app"
+    mkdir -p "$ANTIGRAVITY_HOME/antigravity_2.42.0"
+    tar -xzf "$t_new" -C "$ANTIGRAVITY_HOME/antigravity_2.42.0" --strip-components=1
+
+    assert_eq "$ANTIGRAVITY_HOME/antigravity_2.26.0/antigravity" "$(resolve_app_binary "$ANTIGRAVITY_HOME/antigravity_2.26.0")" "resolve_app_binary encontra binário legado"
+    assert_eq "$ANTIGRAVITY_HOME/antigravity_2.42.0/antigravity-app" "$(resolve_app_binary "$ANTIGRAVITY_HOME/antigravity_2.42.0")" "resolve_app_binary encontra binário antigravity-app"
+
+    list_out="$("$CLI" list)"
+    assert_contains "$list_out" "  2.42.0" "list exibe 2.42.0 com binário antigravity-app"
+
+    use_out="$("$CLI" use 2.42.0)"
+    assert_contains "$use_out" "2.42.0" "use 2.42.0 deve ativar a versão com antigravity-app"
+    assert_eq "2.42.0" "$(get_current_version)" "get_current_version após use 2.42.0"
+    assert_contains "$(cat "$ANTIGRAVITY_DESKTOP_DIR/antigravity.desktop")" "Exec=$ANTIGRAVITY_HOME/current/antigravity-app %U" ".desktop aponta para antigravity-app"
+    assert_eq "RUNNING_ANTIGRAVITY_2.42.0 ARGS:--new-flag" "$("$CLI" --new-flag)" "Launcher executa 2.42.0 via antigravity-app"
+
+    # 11. Testa update e detecção de instalação já existente para release com antigravity-app
+    mkdir -p "$mock_server/antigravity-hub/2.43.0-9999999999999999/linux-x64"
+    cat > "$mock_server/releases.json" <<'EOF'
+[{"version":"2.43.0","execution_id":"9999999999999999"},{"version":"2.42.0","execution_id":"8888888888888888"}]
+EOF
+    create_mock_tarball "$mock_server/antigravity-hub/2.43.0-9999999999999999/linux-x64/Antigravity.tar.gz" "2.43.0" "antigravity-app"
+
+    upd_out="$("$CLI" update)"
+    assert_contains "$upd_out" "Versão ativa definida para: 2.43.0" "update deve ativar 2.43.0 com antigravity-app"
+    assert_eq "RUNNING_ANTIGRAVITY_2.43.0 ARGS:" "$("$CLI")" "Launcher executa 2.43.0 via antigravity-app"
+
+    dry_out="$("$CLI" update --dry-run)"
+    assert_contains "$dry_out" "já está instalada" "update --dry-run reconhece 2.43.0 já instalada via antigravity-app"
+
+    # 12. Testa fallback do launcher quando symlink current não existe e a última versão usa antigravity-app
+    rm -f "$ANTIGRAVITY_HOME/current"
+    assert_eq "RUNNING_ANTIGRAVITY_2.43.0 ARGS:--auto" "$("$CLI" --auto)" "Launcher faz fallback para versão mais nova com antigravity-app"
+    assert_eq "2.43.0" "$(get_current_version)" "Fallback do launcher restaura current para 2.43.0"
 
     if [[ "$TESTS_FAILED" -gt 0 ]]; then
         echo "FALHA: $TESTS_FAILED de $TESTS_RUN asserções falharam." >&2
